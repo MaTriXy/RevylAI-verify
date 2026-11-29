@@ -283,6 +283,34 @@ def _is_profile_running(response: Response) -> bool:
     )
 
 
+def lifetime_unsupported_error(response: Response, *, extend: bool = False) -> VerifyError:
+    try:
+        raw = response.json()
+        maximum = raw.get("max_timeout_seconds") if isinstance(raw, dict) else None
+    except VerifyError:
+        maximum = None
+    fix = (
+        f"timeout of at most {int(maximum)}"
+        if isinstance(maximum, (int, float))
+        and not isinstance(maximum, bool)
+        and float(maximum).is_integer()
+        and maximum > 0
+        else "a shorter timeout"
+    )
+    message = (
+        f"Revyl can't extend this computer that long (lifetime_unsupported); "
+        f"pass {fix} to extend()."
+        if extend
+        else f"No host can keep this computer running that long (lifetime_unsupported); pass {fix}."
+    )
+    return VerifyError(
+        "NOT_AVAILABLE_ON_PLATFORM",
+        message,
+        reason="lifetime_unsupported",
+        http_status=response.status,
+    )
+
+
 def _detail(response: Response) -> str | None:
     try:
         raw = response.json()
@@ -668,31 +696,12 @@ class ComputerSession(Session):
                 http_status=response.status,
             )
         if (
-            suffix == ""
+            suffix in ("", "/extend")
             and method == "POST"
             and response.status == 409
             and detail == "lifetime_unsupported"
         ):
-            try:
-                raw = response.json()
-                maximum = raw.get("max_timeout_seconds") if isinstance(raw, dict) else None
-            except VerifyError:
-                maximum = None
-            fix = (
-                f"timeout of at most {int(maximum)}"
-                if isinstance(maximum, (int, float))
-                and not isinstance(maximum, bool)
-                and float(maximum).is_integer()
-                and maximum > 0
-                else "a shorter timeout"
-            )
-            raise VerifyError(
-                "NOT_AVAILABLE_ON_PLATFORM",
-                "No host can keep this computer running that long (lifetime_unsupported); "
-                f"pass {fix}.",
-                reason="lifetime_unsupported",
-                http_status=response.status,
-            )
+            raise lifetime_unsupported_error(response, extend=suffix == "/extend")
         if suffix == "" and method == "POST" and detail == "inference_not_enabled":
             raise VerifyError(
                 "NOT_AVAILABLE_ON_PLATFORM",
@@ -867,8 +876,11 @@ class ComputerSession(Session):
 
     def extend(self, timeout: int) -> None:
         self._assert_computer_open()
-        if type(timeout) is not int or not 60 <= timeout <= 86_400:
-            raise VerifyError("INVALID_ARGUMENT", "extend() takes whole seconds from 60 to 86400.")
+        if type(timeout) is not int or timeout < 60:
+            raise VerifyError(
+                "INVALID_ARGUMENT",
+                "extend() takes whole seconds, at least 60; Revyl sets the maximum.",
+            )
         report = self._report(
             self._request("POST", "/extend", {"timeout_seconds": timeout}, Deadline(30))
         )

@@ -13,7 +13,7 @@ from typing import Literal, cast
 from urllib.parse import quote
 
 from ._cleanup import install_signal_cleanup, track
-from ._computer import ComputerSession
+from ._computer import ComputerSession, lifetime_unsupported_error
 from ._transport import (
     Client,
     Deadline,
@@ -178,8 +178,8 @@ def open_persistent(
     is; check ``created``.
 
     timeout: how long this run may last before the computer stops itself (keeping its disk), in
-    whole seconds from 60 to 86400. Defaults to 2 hours. Not applied when the computer was already
-    running. Same as Target("mac", timeout=...).
+    whole seconds, at least 60. Revyl sets the maximum (24 hours today). Defaults to 2 hours. Not
+    applied when the computer was already running. Same as Target("mac", timeout=...).
 
     inference: used only when this call creates the computer: run it on Macs whose own vision
     model is loaded, as Target("mac", inference=True) does, so validation() and extract() work on
@@ -214,9 +214,12 @@ def open_persistent(
     if from_snapshot is not None:
         _check_snapshot(from_snapshot, "from_snapshot")
     if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, int) or not 60 <= timeout <= 86400
+        isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 60
     ):
-        raise VerifyError("INVALID_ARGUMENT", "timeout must be whole seconds from 60 to 86400.")
+        raise VerifyError(
+            "INVALID_ARGUMENT",
+            "timeout must be whole seconds, at least 60; Revyl sets the maximum.",
+        )
     if not isinstance(inference, bool):
         raise VerifyError("INVALID_ARGUMENT", "inference must be True or False.")
     if not isinstance(without_inference, bool):
@@ -648,6 +651,8 @@ def _call(
     detail = _detail(response)
     if detail is not None and detail in accept:
         return response
+    if response.status == 409 and detail == "lifetime_unsupported":
+        raise lifetime_unsupported_error(response)
     upgrade = mac_upgrade_message(response) if detail == "computer_not_enabled" else None
     if upgrade is not None:
         raise VerifyError(

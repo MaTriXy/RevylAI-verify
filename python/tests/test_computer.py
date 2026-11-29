@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from revyl_verify._computer import ComputerSession
 from revyl_verify._models import Target
+from revyl_verify._persistent import open_persistent
 from revyl_verify._transport import Client, Deadline, Json, Response, VerifyError, obj
 
 PROCESS_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -353,6 +354,53 @@ class ComputerTests(unittest.TestCase):
         self.assert_code("INVALID_ARGUMENT", lambda: session.exec(["true"], stdin=b"x" * 16_384))
         self.assert_code("INVALID_ARGUMENT", lambda: session.terminate("1234"))
         self.assertEqual(len(self.api.calls), count)
+
+    def test_lifetime_above_24_hours_is_left_to_revyl(self) -> None:
+        self.api.expiry = "2099-01-01T01:00:00Z"
+        self.api.override = lambda method, path, body: (
+            (200, self.api.report()) if path.endswith("/extend") else None
+        )
+        session = ComputerSession.start(
+            self.client, "https://app.example.test", Target("mac", timeout=345_600), 30
+        )
+        session.extend(345_600)
+        self.assertEqual(obj(self.api.calls[0][2])["timeout_seconds"], 345_600)
+        self.assertEqual(
+            self.api.calls[-1],
+            ("POST", f"/api/v1/computer-runs/{self.api.id}/extend", {"timeout_seconds": 345_600}),
+        )
+
+    def test_persistent_start_above_the_maximum_is_refused_without_stopping(self) -> None:
+        computer_id = "22222222-3333-4444-8555-666666666666"
+
+        def respond(method: str, path: str, body: Json) -> tuple[int, Json] | None:
+            if path.startswith("/api/v1/computer-runs/persistent?"):
+                computer: Json = {
+                    "computer_id": computer_id,
+                    "state": "stopped",
+                    "durable": True,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+                return 200, {"computers": [computer], "total": 1}
+            if path.endswith("/start"):
+                return 409, {"detail": "lifetime_unsupported", "max_timeout_seconds": 86_400}
+            return None
+
+        self.api.override = respond
+        backend = f"http://127.0.0.1:{self.api.server.server_port}"
+        with patch("revyl_verify._transport.credentials", return_value="fixture-token"):
+            error = self.assert_code(
+                "NOT_AVAILABLE_ON_PLATFORM",
+                lambda: open_persistent(
+                    computer_id, timeout=345_600, backend_url=backend, log=False
+                ),
+            )
+        self.assertEqual(error.reason, "lifetime_unsupported")
+        self.assertIn("timeout of at most 86400", str(error))
+        self.assertEqual(
+            [path for method, path, _ in self.api.calls if method == "POST"],
+            [f"/api/v1/computer-runs/{computer_id}/start"],
+        )
 
     def test_output_validation(self) -> None:
         session = self.start()
